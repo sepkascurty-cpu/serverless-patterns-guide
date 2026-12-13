@@ -1,13 +1,27 @@
-"""
-Idempotent SQS-triggered Lambda: order payment processor.
+"""Idempotent SQS-triggered Lambda: order payment processor.
+
+Plain-words version: SQS is a courier who would rather deliver twice than
+lose a parcel. For payments, "delivered twice" must never mean "charged
+twice" -- and "failed once" must never mean "silently dropped". Both
+guarantees come from a small state machine in DynamoDB:
+
+    (absent) --claim--> IN_PROGRESS --success--> COMPLETED
+                           |
+                           +--failure--> claim released, queue retries
 
 Patterns demonstrated:
-  1. Idempotency via DynamoDB conditional write (safe under at-least-once delivery)
-  2. Partial batch responses so one poison message never nukes the batch
-  3. Structured logging with the request/message context attached
+  1. Idempotency via DynamoDB conditional write (safe under at-least-once
+     delivery), with the claim RELEASED on failure so the retry is not
+     mistaken for a duplicate. Claiming without releasing is the classic
+     bug: the first attempt fails, the retry is skipped, the order is lost.
+  2. Partial batch responses so one poison message never nukes the batch.
+  3. Malformed messages reported as batch failures (they redrive to the
+     DLQ after maxReceiveCount) instead of raising, which would fail --
+     and redeliver -- every good message in the batch too.
 
-Deploy: zip this file, set env vars TABLE_NAME and AWS region,
-wire the Lambda to the SQS queue with ReportBatchItemFailures enabled.
+Deploy: zip this file, set env var TABLE_NAME, wire the Lambda to the SQS
+queue with ReportBatchItemFailures enabled. Table key: order_id (string),
+TTL attribute: ttl.
 """
 
 import json
@@ -26,19 +40,14 @@ TABLE_NAME = os.environ.get("TABLE_NAME", "order-idempotency")
 table = dynamodb.Table(TABLE_NAME)
 
 
-def claim_idempotency(order_id: str, ttl_hours: int = 24) -> bool:
-    """Return True if this is the first time we see order_id, else False.
-
-    Uses a conditional PutItem: the write succeeds only when the key
-    does not already exist, which makes the claim atomic even when two
-    concurrent invocations race on a redelivered message.
-    """
+def claim(order_id: str, ttl_hours: int = 24) -> bool:
+    """Atomically claim order_id. True = we own it, False = already seen."""
     try:
         table.put_item(
             Item={
                 "order_id": order_id,
+                "status": "IN_PROGRESS",
                 "claimed_at": int(time.time()),
-                # auto-expire the record so the table never grows unbounded
                 "ttl": int(time.time()) + ttl_hours * 3600,
             },
             ConditionExpression="attribute_not_exists(order_id)",
@@ -46,22 +55,47 @@ def claim_idempotency(order_id: str, ttl_hours: int = 24) -> bool:
         return True
     except ClientError as exc:
         if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
-            logger.info("duplicate delivery skipped", extra={"order_id": order_id})
+            logger.info("duplicate delivery skipped: %s", order_id)
             return False
         raise
 
 
-def process_order(order: dict) -> None:
-    """Business logic goes here: charge payment, emit order.paid, etc."""
-    logger.info(
-        "processing order",
-        extra={"order_id": order["order_id"], "amount": order.get("amount")},
+def complete(order_id: str) -> None:
+    """Mark the claim COMPLETED; later duplicates stay skipped forever
+    (until TTL expiry, by which time the queue can no longer redeliver)."""
+    table.update_item(
+        Key={"order_id": order_id},
+        UpdateExpression="SET #s = :done",
+        ExpressionAttributeNames={"#s": "status"},
+        ExpressionAttributeValues={":done": "COMPLETED"},
     )
-    # ... call payment provider, publish to EventBridge ...
+
+
+def release(order_id: str) -> None:
+    """Forget an IN_PROGRESS claim after a transient failure, so the
+    queue's retry is processed instead of skipped as a duplicate."""
+    table.delete_item(
+        Key={"order_id": order_id},
+        ConditionExpression="#s = :wip",
+        ExpressionAttributeNames={"#s": "status"},
+        ExpressionAttributeValues={":wip": "IN_PROGRESS"},
+    )
+
+
+def process_order(order: dict) -> None:
+    """Business logic goes here: charge payment, emit order.paid, etc.
+
+    Must itself be safe to call again after a partial failure (e.g. pass
+    order_id as the payment provider's idempotency key) -- no local
+    state machine can undo an external charge that already succeeded.
+    """
+    logger.info("processing order %s amount=%s",
+                order["order_id"], order.get("amount"))
+    # ... call payment provider with idempotency key = order_id ...
 
 
 def lambda_handler(event, context):  # noqa: ANN001, ANN201 - Lambda signature
-    """SQS event source mapping entrypoint with partial batch responses."""
+    """SQS entrypoint with partial batch responses."""
     batch_failures = []
 
     for record in event.get("Records", []):
@@ -69,21 +103,25 @@ def lambda_handler(event, context):  # noqa: ANN001, ANN201 - Lambda signature
         try:
             order = json.loads(record["body"])
             order_id = order["order_id"]
-        except (json.JSONDecodeError, KeyError) as exc:
-            # Malformed payload: never retry, it will never parse.
-            # Send to DLQ via the queue's redrive policy instead of failing.
-            logger.error("unparseable message", extra={"message_id": message_id})
-            raise exc
+        except (json.JSONDecodeError, KeyError):
+            # Malformed payload will never parse. Report ONLY this message:
+            # SQS redrives it to the DLQ after maxReceiveCount, while the
+            # good siblings are deleted as processed. Raising here would
+            # redeliver the whole batch instead.
+            logger.error("unparseable message %s -> DLQ path", message_id)
+            batch_failures.append({"itemIdentifier": message_id})
+            continue
 
-        if not claim_idempotency(order_id):
-            continue  # duplicate delivery, already processed
+        if not claim(order_id):
+            continue  # duplicate delivery, already handled
 
         try:
             process_order(order)
         except Exception:
-            # Transient failure: report ONLY this message so SQS retries it
-            # while the rest of the batch is deleted as successfully processed.
-            logger.exception("order failed, will retry", extra={"order_id": order_id})
+            logger.exception("order failed, releasing claim: %s", order_id)
+            release(order_id)
             batch_failures.append({"itemIdentifier": message_id})
+        else:
+            complete(order_id)
 
     return {"batchItemFailures": batch_failures}
